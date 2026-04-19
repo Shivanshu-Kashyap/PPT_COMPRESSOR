@@ -1,0 +1,611 @@
+import os
+import tempfile
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+
+from reduce_ppt_size import (
+    QUALITY_PRESETS,
+    analyze_ppt_media,
+    bytes_to_mb,
+    ffmpeg_available,
+    file_size_mb,
+    reduce_by_target_mb,
+    rewrite_pptx_once,
+)
+
+
+app = FastAPI(title="PPT Size Reducer")
+
+
+def parse_quality_value(value: str) -> int:
+    preset = QUALITY_PRESETS.get(value)
+    if preset is not None:
+        return preset
+    return int(value)
+
+
+def render_page(message: str = "", tone: str = "info") -> str:
+    colors = {
+        "info": ("rgba(14, 35, 58, 0.82)", "#d9f3ff", "#5eead4"),
+        "success": ("rgba(10, 48, 36, 0.84)", "#dcfce7", "#34d399"),
+        "error": ("rgba(62, 17, 20, 0.86)", "#fee2e2", "#fb7185"),
+    }
+    bg, text, border = colors.get(tone, colors["info"])
+    notice = ""
+    if message:
+        notice = (
+            f"<div style='margin:22px 0 0;padding:16px 18px;border-radius:18px;"
+            f"background:{bg};color:{text};border:1px solid {border};'>{message}</div>"
+        )
+
+    video_note = (
+        "Video recompression is enabled."
+        if ffmpeg_available()
+        else "Video recompression is unavailable in this runtime, so only supported images will be reduced."
+    )
+
+    return f"""
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PPT Size Reducer</title>
+  <style>
+    :root {{
+      --bg: #f4efe7;
+      --paper: rgba(255, 251, 245, 0.82);
+      --paper-strong: rgba(255, 248, 239, 0.94);
+      --ink: #1f2937;
+      --muted: #5b6575;
+      --line: rgba(71, 85, 105, 0.18);
+      --accent: #d95d39;
+      --accent-2: #f1a208;
+      --accent-3: #127475;
+      --shadow: 0 30px 80px rgba(31, 41, 55, 0.14);
+      --radius-xl: 28px;
+      --radius-lg: 20px;
+      --radius-md: 16px;
+      --radius-sm: 12px;
+    }}
+    * {{
+      box-sizing: border-box;
+    }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", "Trebuchet MS", system-ui, sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top left, rgba(217, 93, 57, 0.16), transparent 30%),
+        radial-gradient(circle at 85% 20%, rgba(18, 116, 117, 0.18), transparent 26%),
+        linear-gradient(135deg, #f7f1e8 0%, #efe6d8 50%, #f7f3ec 100%);
+    }}
+    .wrap {{
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 36px 24px 48px;
+    }}
+    .shell {{
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr;
+      gap: 24px;
+      align-items: stretch;
+    }}
+    .panel {{
+      position: relative;
+      overflow: hidden;
+      background: var(--paper);
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(16px);
+    }}
+    .hero {{
+      padding: 34px;
+      min-height: 100%;
+      background:
+        linear-gradient(160deg, rgba(255, 255, 255, 0.74), rgba(255, 248, 239, 0.82)),
+        linear-gradient(140deg, rgba(217, 93, 57, 0.08), rgba(18, 116, 117, 0.08));
+    }}
+    .hero::after {{
+      content: "";
+      position: absolute;
+      right: -70px;
+      bottom: -80px;
+      width: 240px;
+      height: 240px;
+      background: radial-gradient(circle, rgba(217, 93, 57, 0.16), transparent 68%);
+      pointer-events: none;
+    }}
+    .eyebrow {{
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(18, 116, 117, 0.1);
+      color: #115e59;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }}
+    h1 {{
+      margin: 18px 0 12px;
+      font-size: clamp(2.4rem, 5vw, 4.7rem);
+      line-height: 0.96;
+      letter-spacing: -0.05em;
+      max-width: 9ch;
+    }}
+    p {{
+      color: var(--muted);
+      line-height: 1.6;
+      margin: 0;
+    }}
+    .lead {{
+      max-width: 54ch;
+      font-size: 1.04rem;
+      margin-bottom: 22px;
+    }}
+    .stat-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin: 28px 0 22px;
+    }}
+    .stat {{
+      padding: 18px;
+      border-radius: var(--radius-lg);
+      background: rgba(255, 255, 255, 0.62);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+    }}
+    .stat strong {{
+      display: block;
+      font-size: 1.35rem;
+      margin-bottom: 6px;
+      color: #111827;
+    }}
+    .stat span {{
+      font-size: 0.93rem;
+      color: var(--muted);
+    }}
+    .badges {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 18px;
+    }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.76);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      color: #334155;
+      font-size: 0.92rem;
+      font-weight: 600;
+    }}
+    .form-panel {{
+      padding: 24px;
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(250, 245, 237, 0.86));
+    }}
+    .form-card {{
+      padding: 22px;
+      border-radius: 24px;
+      background: var(--paper-strong);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+    }}
+    .section-title {{
+      margin: 0 0 6px;
+      font-size: 1.35rem;
+      line-height: 1.1;
+    }}
+    .section-copy {{
+      margin-bottom: 16px;
+      color: var(--muted);
+      font-size: 0.96rem;
+    }}
+    label {{
+      display: block;
+      margin: 0 0 8px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      color: #334155;
+    }}
+    input, select {{
+      width: 100%;
+      padding: 13px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(100, 116, 139, 0.28);
+      background: rgba(255, 255, 255, 0.9);
+      color: #0f172a;
+      transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+    }}
+    input:focus, select:focus {{
+      outline: none;
+      border-color: rgba(217, 93, 57, 0.7);
+      box-shadow: 0 0 0 4px rgba(217, 93, 57, 0.12);
+    }}
+    input[type="file"] {{
+      padding: 12px;
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(249, 250, 251, 0.92));
+    }}
+    input[type="file"]::file-selector-button {{
+      margin-right: 12px;
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-weight: 700;
+      background: #efe7db;
+      color: #8a3d20;
+      cursor: pointer;
+    }}
+    button {{
+      margin-top: 8px;
+      width: 100%;
+      border: 0;
+      border-radius: 18px;
+      padding: 16px 18px;
+      font-weight: 700;
+      font-size: 1rem;
+      cursor: pointer;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: white;
+      box-shadow: 0 18px 35px rgba(217, 93, 57, 0.26);
+      transition: transform 150ms ease, box-shadow 150ms ease, filter 150ms ease;
+    }}
+    button:hover {{
+      transform: translateY(-1px);
+      box-shadow: 0 22px 42px rgba(217, 93, 57, 0.3);
+      filter: saturate(1.02);
+    }}
+    .row {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }}
+    .small {{
+      font-size: 14px;
+      color: var(--muted);
+    }}
+    .field {{
+      margin-bottom: 16px;
+    }}
+    .mode-pills {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 16px;
+    }}
+    .pill {{
+      position: relative;
+      padding: 14px 14px 14px 42px;
+      border-radius: 16px;
+      border: 1px solid rgba(100, 116, 139, 0.18);
+      background: rgba(255, 255, 255, 0.72);
+      color: #334155;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+    }}
+    .pill input {{
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }}
+    .pill::before {{
+      content: "";
+      position: absolute;
+      left: 14px;
+      top: 50%;
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      border: 2px solid rgba(100, 116, 139, 0.46);
+      transform: translateY(-50%);
+      background: white;
+    }}
+    .pill.active {{
+      border-color: rgba(18, 116, 117, 0.32);
+      background: linear-gradient(135deg, rgba(18, 116, 117, 0.12), rgba(217, 93, 57, 0.1));
+      color: #0f172a;
+    }}
+    .pill.active::before {{
+      border-color: var(--accent-3);
+      box-shadow: inset 0 0 0 4px var(--accent-3);
+    }}
+    .helper-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+    }}
+    .helper {{
+      padding: 12px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      font-size: 0.88rem;
+      color: #475569;
+    }}
+    .footer-note {{
+      margin-top: 16px;
+      font-size: 0.85rem;
+      color: #64748b;
+    }}
+    .loading {{
+      display: none;
+      margin-top: 14px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      background: rgba(18, 116, 117, 0.08);
+      color: #115e59;
+      border: 1px solid rgba(18, 116, 117, 0.18);
+      font-weight: 600;
+    }}
+    .loading.show {{
+      display: block;
+    }}
+    .dot {{
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      margin-right: 8px;
+      border-radius: 999px;
+      background: var(--accent-3);
+      box-shadow: 14px 0 0 rgba(18, 116, 117, 0.45), 28px 0 0 rgba(18, 116, 117, 0.22);
+      animation: pulse 1s infinite linear;
+    }}
+    @keyframes pulse {{
+      0% {{ transform: translateX(0); opacity: 1; }}
+      50% {{ transform: translateX(4px); opacity: 0.72; }}
+      100% {{ transform: translateX(0); opacity: 1; }}
+    }}
+    @media (max-width: 720px) {{
+      .shell {{
+        grid-template-columns: 1fr;
+      }}
+      .row {{
+        grid-template-columns: 1fr;
+      }}
+      .mode-pills {{
+        grid-template-columns: 1fr;
+      }}
+      .helper-grid {{
+        grid-template-columns: 1fr;
+      }}
+      .stat-grid {{
+        grid-template-columns: 1fr;
+      }}
+      .wrap {{
+        padding: 16px 14px 28px;
+      }}
+      .hero, .form-panel {{
+        padding: 20px;
+      }}
+      .form-card {{
+        padding: 20px;
+      }}
+    }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="shell">
+      <section class="panel hero">
+        <div class="eyebrow">Vercel Edition</div>
+        <h1>Compress large decks without wrecking the slides.</h1>
+        <p class="lead">Drop in a PowerPoint, pick a target, and let the app squeeze oversized images and supported embedded videos into a smaller, easier-to-share deck.</p>
+        <div class="stat-grid">
+          <div class="stat">
+            <strong>Images</strong>
+            <span>JPG and PNG assets are recompressed inside the PPT package.</span>
+          </div>
+          <div class="stat">
+            <strong>Video-Aware</strong>
+            <span>MP4, MOV, and M4V media can be reduced when the runtime supports ffmpeg.</span>
+          </div>
+          <div class="stat">
+            <strong>Same Layout</strong>
+            <span>Slides, structure, and content placement stay intact.</span>
+          </div>
+        </div>
+        <div class="badges">
+          <div class="badge">Target-size mode for quick sharing</div>
+          <div class="badge">Quality mode for tighter control</div>
+          <div class="badge">{video_note}</div>
+        </div>
+        {notice}
+      </section>
+
+      <section class="panel form-panel">
+        <div class="form-card">
+          <h2 class="section-title">Upload and reduce</h2>
+          <p class="section-copy">Built for deployment on Vercel with a clean upload flow and a faster compression pipeline for video-heavy presentations.</p>
+          <form id="compress-form" method="post" action="/compress" enctype="multipart/form-data">
+            <div class="field">
+              <label for="pptx_file">PowerPoint file</label>
+              <input id="pptx_file" name="pptx_file" type="file" accept=".pptx" required>
+            </div>
+
+            <div class="field">
+              <label>Compression mode</label>
+              <div class="mode-pills">
+                <label class="pill active" data-mode-choice="target_mb">
+                  <input type="radio" name="mode" value="target_mb" checked>
+                  Hit a target size
+                </label>
+                <label class="pill" data-mode-choice="quality">
+                  <input type="radio" name="mode" value="quality">
+                  Tune by quality
+                </label>
+              </div>
+            </div>
+
+            <div class="row">
+              <div class="field" data-mode-field="target_mb">
+                <label for="target_mb">Target size (MB)</label>
+                <input id="target_mb" name="target_mb" type="number" min="0.1" step="0.1" value="8.0">
+              </div>
+              <div class="field" data-mode-field="quality">
+                <label for="quality">Quality</label>
+                <select id="quality" name="quality">
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                  <option value="high">High</option>
+                  <option value="60">Custom 60</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="row">
+              <div class="field">
+                <label for="scale">Scale</label>
+                <input id="scale" name="scale" type="number" min="0.1" max="1.0" step="0.01" value="0.85">
+              </div>
+              <div class="field">
+                <label for="preset_hint">Recommended use</label>
+                <select id="preset_hint" disabled>
+                  <option>8 MB for email/share links</option>
+                </select>
+              </div>
+            </div>
+
+            <button id="submit-button" type="submit">Compress PPT</button>
+            <div id="loading-state" class="loading">
+              <span class="dot"></span>
+              Compression is running. Video-heavy files can take a bit longer.
+            </div>
+
+            <div class="helper-grid">
+              <div class="helper">Best for oversized screenshots, exported dashboards, and image-heavy decks.</div>
+              <div class="helper">Target mode is fastest when you want a good shareable output without manual tuning.</div>
+              <div class="helper">If your deck has a long demo clip, stronger reduction may still take extra time.</div>
+            </div>
+            <p class="footer-note">This deployed UI uses FastAPI rather than Streamlit so it fits Vercel's Python runtime model cleanly.</p>
+          </form>
+        </div>
+      </section>
+    </div>
+  </div>
+  <script>
+    const pills = Array.from(document.querySelectorAll('[data-mode-choice]'));
+    const modeInputs = Array.from(document.querySelectorAll('input[name="mode"]'));
+    const targetField = document.querySelector('[data-mode-field="target_mb"]');
+    const qualityField = document.querySelector('[data-mode-field="quality"]');
+    const form = document.getElementById('compress-form');
+    const loadingState = document.getElementById('loading-state');
+    const submitButton = document.getElementById('submit-button');
+
+    function syncModeUI() {{
+      const activeMode = modeInputs.find((input) => input.checked)?.value || 'target_mb';
+      pills.forEach((pill) => {{
+        pill.classList.toggle('active', pill.dataset.modeChoice === activeMode);
+      }});
+      targetField.style.opacity = activeMode === 'target_mb' ? '1' : '0.68';
+      qualityField.style.opacity = activeMode === 'quality' ? '1' : '0.68';
+    }}
+
+    modeInputs.forEach((input) => {{
+      input.addEventListener('change', syncModeUI);
+    }});
+
+    form.addEventListener('submit', () => {{
+      submitButton.textContent = 'Compressing...';
+      submitButton.disabled = true;
+      loadingState.classList.add('show');
+    }});
+
+    syncModeUI();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home() -> HTMLResponse:
+    return HTMLResponse(render_page())
+
+
+@app.get("/health")
+async def health() -> JSONResponse:
+    return JSONResponse({"ok": True, "ffmpeg": ffmpeg_available()})
+
+
+@app.post("/compress")
+async def compress(
+    pptx_file: UploadFile = File(...),
+    mode: str = Form("target_mb"),
+    target_mb: float = Form(8.0),
+    quality: str = Form("medium"),
+    scale: float = Form(0.85),
+) -> Response:
+    if not pptx_file.filename or not pptx_file.filename.lower().endswith(".pptx"):
+        return HTMLResponse(render_page("Please upload a valid .pptx file.", "error"), status_code=400)
+
+    file_bytes = await pptx_file.read()
+
+    with tempfile.TemporaryDirectory(prefix="ppt_api_") as tmpdir:
+        input_path = os.path.join(tmpdir, pptx_file.filename)
+        output_name = f"{Path(pptx_file.filename).stem}_compressed.pptx"
+        output_path = os.path.join(tmpdir, output_name)
+
+        with open(input_path, "wb") as f:
+            f.write(file_bytes)
+
+        original_mb = file_size_mb(input_path)
+        media_stats = analyze_ppt_media(input_path)
+
+        if mode == "quality":
+            quality_value = parse_quality_value(quality)
+            rewrite_pptx_once(
+                input_path=input_path,
+                output_path=output_path,
+                quality=quality_value,
+                scale=scale,
+            )
+            status_text = (
+                f"Original: {original_mb:.2f} MB. "
+                f"Mode: quality {quality_value}, scale {scale:.2f}. "
+                f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
+            )
+        else:
+            used_quality, final_mb, _, found_under_target = reduce_by_target_mb(
+                input_path=input_path,
+                output_path=output_path,
+                target_mb=target_mb,
+            )
+            if found_under_target:
+                status_text = (
+                    f"Original: {original_mb:.2f} MB. "
+                    f"Output: {final_mb:.2f} MB for target {target_mb:.2f} MB. "
+                    f"Selected quality approx: {used_quality}. "
+                    f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
+                )
+            else:
+                status_text = (
+                    f"Original: {original_mb:.2f} MB. "
+                    f"Could not reach {target_mb:.2f} MB. "
+                    f"Supported image/video bytes: {bytes_to_mb(media_stats.compressible_bytes):.2f} MB."
+                )
+
+        with open(output_path, "rb") as f:
+            output_bytes = f.read()
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{output_name}"',
+        "X-Compression-Status": status_text,
+    }
+    return Response(
+        content=output_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        headers=headers,
+    )

@@ -21,6 +21,7 @@ import io
 import os
 import shutil
 import subprocess
+import tempfile
 import uuid
 import zipfile
 from dataclasses import dataclass
@@ -165,9 +166,21 @@ def clamp_dimension(value: int) -> int:
 
 
 def temp_root_dir() -> str:
-    root = os.path.join(os.getcwd(), ".tmp_work")
-    os.makedirs(root, exist_ok=True)
-    return root
+    candidates = [
+        os.path.join(tempfile.gettempdir(), "ppt_size_reducer"),
+        os.path.join(os.getcwd(), ".tmp_work"),
+    ]
+    last_error: OSError | None = None
+    for root in candidates:
+        try:
+            os.makedirs(root, exist_ok=True)
+            return root
+        except OSError as exc:
+            last_error = exc
+
+    if last_error is not None:
+        raise last_error
+    raise OSError("Could not create a writable temporary directory")
 
 
 def create_temp_workdir(prefix: str) -> str:
