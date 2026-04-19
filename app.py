@@ -107,77 +107,99 @@ action_clicked = st.button(
 )
 
 if action_clicked and uploaded is not None:
-    with st.spinner("Processing your file..."):
-        with tempfile.TemporaryDirectory(prefix="ppt_ui_") as tmpdir:
-            input_path = os.path.join(tmpdir, uploaded.name)
+    progress_bar = st.progress(0, text="Preparing your file...")
+    status_placeholder = st.empty()
 
-            with open(input_path, "wb") as f:
-                f.write(uploaded.getbuffer())
+    def report_progress(percent: int, message: str) -> None:
+        progress_bar.progress(percent, text=f"{percent}% done")
+        status_placeholder.caption(message)
 
-            try:
-                if tool_mode == "Reduce PPT":
-                    output_name = f"{Path(uploaded.name).stem}_compressed.pptx"
-                    output_path = os.path.join(tmpdir, output_name)
-                    original_mb = file_size_mb(input_path)
-                    media_stats = analyze_ppt_media(input_path)
+    with tempfile.TemporaryDirectory(prefix="ppt_ui_") as tmpdir:
+        input_path = os.path.join(tmpdir, uploaded.name)
 
-                    if mode == "By quality":
-                        _, final_mb = rewrite_pptx_once(
-                            input_path=input_path,
-                            output_path=output_path,
-                            quality=int(quality_value),
-                            scale=float(scale_value),
-                        )
-                        st.success("Compression complete.")
-                        st.write(f"Original size: {original_mb:.2f} MB")
-                        st.write(f"Output size: {final_mb:.2f} MB")
-                        st.write(f"Quality: {int(quality_value)}")
-                        st.write(f"Scale: {float(scale_value):.2f}")
-                    else:
-                        used_quality, final_mb, exact_target_size, found_under_target = reduce_by_target_mb(
-                            input_path=input_path,
-                            output_path=output_path,
-                            target_mb=float(target_mb_value),
-                        )
-                        if found_under_target and exact_target_size:
-                            st.success("Compression complete. Exact target size achieved.")
-                        elif found_under_target:
-                            st.warning("Compression reached target range, but exact-size padding failed.")
-                        else:
-                            st.error("Could not reach the requested target size. Showing smallest possible result.")
-                            required_reduction = max(0.0, original_mb - float(target_mb_value))
-                            max_theoretical_reduction = bytes_to_mb(media_stats.compressible_bytes)
-                            st.info(
-                                "This PPT has limited compressible image/video media. "
-                                f"Needs {required_reduction:.2f} MB reduction, but only about "
-                                f"{max_theoretical_reduction:.2f} MB is in supported image/video assets."
-                            )
-                        st.write(f"Original size: {original_mb:.2f} MB")
-                        st.write(f"Output size: {final_mb:.2f} MB")
-                        st.write(f"Target size: {float(target_mb_value):.2f} MB")
-                        st.write(f"Selected quality (approx): {used_quality}")
-                        st.write(
-                            "Breakdown: "
-                            f"{media_stats.image_files} image file(s) "
-                            f"({bytes_to_mb(media_stats.image_bytes):.2f} MB), "
-                            f"{media_stats.video_files} video file(s) "
-                            f"({bytes_to_mb(media_stats.video_bytes):.2f} MB)."
-                        )
+        with open(input_path, "wb") as f:
+            f.write(uploaded.getbuffer())
+
+        try:
+            report_progress(5, "Upload received. Preparing processing workspace.")
+
+            if tool_mode == "Reduce PPT":
+                output_name = f"{Path(uploaded.name).stem}_compressed.pptx"
+                output_path = os.path.join(tmpdir, output_name)
+                original_mb = file_size_mb(input_path)
+                media_stats = analyze_ppt_media(input_path)
+                report_progress(10, "PowerPoint loaded. Inspecting media assets.")
+
+                if mode == "By quality":
+                    _, final_mb = rewrite_pptx_once(
+                        input_path=input_path,
+                        output_path=output_path,
+                        quality=int(quality_value),
+                        scale=float(scale_value),
+                        progress_callback=report_progress,
+                        progress_base=12,
+                        progress_span=84,
+                    )
+                    report_progress(100, "Compression complete.")
+                    st.success("Compression complete.")
+                    st.write(f"Original size: {original_mb:.2f} MB")
+                    st.write(f"Output size: {final_mb:.2f} MB")
+                    st.write(f"Quality: {int(quality_value)}")
+                    st.write(f"Scale: {float(scale_value):.2f}")
                 else:
-                    output_path, _ = convert_file(input_path, conversion_preset_key, tmpdir)
-                    output_name = os.path.basename(output_path)
-                    st.success("Conversion complete.")
-                    st.write(f"Input: {uploaded.name}")
-                    st.write(f"Output: {output_name}")
-
-                with open(output_path, "rb") as f:
-                    output_bytes = f.read()
-
-                st.download_button(
-                    label=download_label,
-                    data=output_bytes,
-                    file_name=output_name,
-                    mime="application/octet-stream",
+                    used_quality, final_mb, exact_target_size, found_under_target = reduce_by_target_mb(
+                        input_path=input_path,
+                        output_path=output_path,
+                        target_mb=float(target_mb_value),
+                        progress_callback=report_progress,
+                    )
+                    if found_under_target and exact_target_size:
+                        st.success("Compression complete. Exact target size achieved.")
+                    elif found_under_target:
+                        st.warning("Compression reached target range, but exact-size padding failed.")
+                    else:
+                        st.error("Could not reach the requested target size. Showing smallest possible result.")
+                        required_reduction = max(0.0, original_mb - float(target_mb_value))
+                        max_theoretical_reduction = bytes_to_mb(media_stats.compressible_bytes)
+                        st.info(
+                            "This PPT has limited compressible image/video media. "
+                            f"Needs {required_reduction:.2f} MB reduction, but only about "
+                            f"{max_theoretical_reduction:.2f} MB is in supported image/video assets."
+                        )
+                    st.write(f"Original size: {original_mb:.2f} MB")
+                    st.write(f"Output size: {final_mb:.2f} MB")
+                    st.write(f"Target size: {float(target_mb_value):.2f} MB")
+                    st.write(f"Selected quality (approx): {used_quality}")
+                    st.write(
+                        "Breakdown: "
+                        f"{media_stats.image_files} image file(s) "
+                        f"({bytes_to_mb(media_stats.image_bytes):.2f} MB), "
+                        f"{media_stats.video_files} video file(s) "
+                        f"({bytes_to_mb(media_stats.video_bytes):.2f} MB)."
+                    )
+            else:
+                output_path, _ = convert_file(
+                    input_path,
+                    conversion_preset_key,
+                    tmpdir,
+                    progress_callback=report_progress,
                 )
-            except Exception as exc:
-                st.error(f"Processing failed: {exc}")
+                output_name = os.path.basename(output_path)
+                report_progress(100, "Conversion complete.")
+                st.success("Conversion complete.")
+                st.write(f"Input: {uploaded.name}")
+                st.write(f"Output: {output_name}")
+
+            with open(output_path, "rb") as f:
+                output_bytes = f.read()
+
+            st.download_button(
+                label=download_label,
+                data=output_bytes,
+                file_name=output_name,
+                mime="application/octet-stream",
+            )
+        except Exception as exc:
+            progress_bar.progress(100, text="Processing stopped")
+            status_placeholder.caption("The job stopped because an error occurred.")
+            st.error(f"Processing failed: {exc}")

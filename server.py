@@ -1,6 +1,10 @@
 import os
 import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -24,6 +28,47 @@ from reduce_ppt_size import (
 
 
 app = FastAPI(title="PPT Size Reducer")
+JOB_STORE: dict[str, dict[str, Any]] = {}
+JOB_LOCK = threading.Lock()
+
+
+def create_job(filename: str, workflow: str) -> str:
+    job_id = uuid.uuid4().hex
+    with JOB_LOCK:
+        JOB_STORE[job_id] = {
+            "id": job_id,
+            "filename": filename,
+            "workflow": workflow,
+            "state": "queued",
+            "progress": 0,
+            "message": "Upload received. Waiting to start.",
+            "summary": "",
+            "error": "",
+            "media_type": "",
+            "output_name": "",
+            "output_path": "",
+            "download_ready": False,
+            "created_at": time.time(),
+        }
+    return job_id
+
+
+def update_job(job_id: str, **changes: Any) -> None:
+    with JOB_LOCK:
+        job = JOB_STORE.get(job_id)
+        if job is None:
+            return
+        job.update(changes)
+
+
+def serialize_job(job_id: str) -> dict[str, Any] | None:
+    with JOB_LOCK:
+        job = JOB_STORE.get(job_id)
+        if job is None:
+            return None
+        payload = dict(job)
+    payload["download_url"] = f"/api/jobs/{job_id}/download" if payload["download_ready"] else ""
+    return payload
 
 
 def parse_quality_value(value: str) -> int:
@@ -43,6 +88,109 @@ def preset_options_markup() -> str:
             f'<option value="{preset.key}"{disabled}>{preset.label}{suffix}</option>'
         )
     return "\n".join(options)
+
+
+def run_job(
+    job_id: str,
+    *,
+    filename: str,
+    file_bytes: bytes,
+    workflow: str,
+    mode: str,
+    target_mb: float,
+    quality: str,
+    scale: float,
+    conversion_preset: str,
+) -> None:
+    tmpdir = tempfile.mkdtemp(prefix="ppt_job_")
+    try:
+        update_job(job_id, state="running", progress=3, message="Preparing workspace.")
+        input_path = os.path.join(tmpdir, filename)
+        with open(input_path, "wb") as f:
+            f.write(file_bytes)
+
+        def report_progress(percent: int, message: str) -> None:
+            update_job(job_id, state="running", progress=percent, message=message)
+
+        if workflow == "convert":
+            report_progress(8, "Upload saved. Starting conversion.")
+            output_path, media_type = convert_file(
+                input_path,
+                conversion_preset,
+                tmpdir,
+                progress_callback=report_progress,
+            )
+            output_name = os.path.basename(output_path)
+            status_text = f"Converted {filename} to {output_name}."
+        else:
+            if not filename.lower().endswith(".pptx"):
+                raise ValueError("PPT reduction requires a .pptx file.")
+
+            output_name = f"{Path(filename).stem}_compressed.pptx"
+            output_path = os.path.join(tmpdir, output_name)
+            media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            original_mb = file_size_mb(input_path)
+            media_stats = analyze_ppt_media(input_path)
+            report_progress(8, "PowerPoint uploaded. Inspecting slides and media.")
+
+            if mode == "quality":
+                quality_value = parse_quality_value(quality)
+                _, final_mb = rewrite_pptx_once(
+                    input_path=input_path,
+                    output_path=output_path,
+                    quality=quality_value,
+                    scale=scale,
+                    progress_callback=report_progress,
+                    progress_base=12,
+                    progress_span=84,
+                )
+                status_text = (
+                    f"Original: {original_mb:.2f} MB. "
+                    f"Output: {final_mb:.2f} MB. "
+                    f"Mode: quality {quality_value}, scale {scale:.2f}. "
+                    f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
+                )
+            else:
+                used_quality, final_mb, _, found_under_target = reduce_by_target_mb(
+                    input_path=input_path,
+                    output_path=output_path,
+                    target_mb=target_mb,
+                    progress_callback=report_progress,
+                )
+                if found_under_target:
+                    status_text = (
+                        f"Original: {original_mb:.2f} MB. "
+                        f"Output: {final_mb:.2f} MB for target {target_mb:.2f} MB. "
+                        f"Selected quality approx: {used_quality}. "
+                        f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
+                    )
+                else:
+                    status_text = (
+                        f"Original: {original_mb:.2f} MB. "
+                        f"Could not reach {target_mb:.2f} MB. "
+                        f"Smallest result: {final_mb:.2f} MB. "
+                        f"Supported image/video bytes: {bytes_to_mb(media_stats.compressible_bytes):.2f} MB."
+                    )
+
+        update_job(
+            job_id,
+            state="complete",
+            progress=100,
+            message="Ready to download.",
+            summary=status_text,
+            media_type=media_type,
+            output_name=output_name,
+            output_path=output_path,
+            download_ready=True,
+        )
+    except Exception as exc:
+        update_job(
+            job_id,
+            state="failed",
+            progress=100,
+            message="Processing failed.",
+            error=str(exc),
+        )
 
 
 def render_page(message: str = "", tone: str = "info") -> str:
@@ -377,6 +525,68 @@ def render_page(message: str = "", tone: str = "info") -> str:
     .loading.show {{
       display: block;
     }}
+    .progress-shell {{
+      display: none;
+      margin-top: 14px;
+      padding: 16px;
+      border-radius: 18px;
+      background: rgba(15, 23, 42, 0.05);
+      border: 1px solid rgba(100, 116, 139, 0.16);
+    }}
+    .progress-shell.show {{
+      display: block;
+    }}
+    .progress-meta {{
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 10px;
+      font-weight: 700;
+      color: #1f2937;
+    }}
+    .progress-track {{
+      width: 100%;
+      height: 12px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(148, 163, 184, 0.25);
+    }}
+    .progress-fill {{
+      width: 0%;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, var(--accent-3), var(--accent), var(--accent-2));
+      transition: width 220ms ease;
+    }}
+    .progress-status {{
+      margin-top: 10px;
+      color: #475569;
+      font-size: 0.95rem;
+      min-height: 1.4em;
+    }}
+    .progress-summary {{
+      margin-top: 8px;
+      color: #334155;
+      font-size: 0.92rem;
+      line-height: 1.5;
+      min-height: 1.5em;
+    }}
+    .download-link {{
+      display: none;
+      margin-top: 14px;
+      text-align: center;
+      text-decoration: none;
+      border-radius: 16px;
+      padding: 14px 16px;
+      font-weight: 700;
+      background: linear-gradient(135deg, #127475 0%, #0f766e 100%);
+      color: white;
+      box-shadow: 0 14px 30px rgba(18, 116, 117, 0.22);
+    }}
+    .download-link.show {{
+      display: block;
+    }}
     .dot {{
       display: inline-block;
       width: 8px;
@@ -527,7 +737,19 @@ def render_page(message: str = "", tone: str = "info") -> str:
             <button id="submit-button" type="submit">Compress PPT</button>
             <div id="loading-state" class="loading">
               <span class="dot"></span>
-              Processing is running. Video-heavy files can take a bit longer.
+              Processing is running. Live progress is shown below.
+            </div>
+            <div id="progress-shell" class="progress-shell" aria-live="polite">
+              <div class="progress-meta">
+                <span id="progress-label">Waiting to start</span>
+                <span id="progress-percent">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="progress-fill" class="progress-fill"></div>
+              </div>
+              <div id="progress-status" class="progress-status">Your file will start processing as soon as upload completes.</div>
+              <div id="progress-summary" class="progress-summary"></div>
+              <a id="download-link" class="download-link" href="">Download result</a>
             </div>
 
             <div class="helper-grid">
@@ -552,6 +774,67 @@ def render_page(message: str = "", tone: str = "info") -> str:
     const form = document.getElementById('compress-form');
     const loadingState = document.getElementById('loading-state');
     const submitButton = document.getElementById('submit-button');
+    const progressShell = document.getElementById('progress-shell');
+    const progressFill = document.getElementById('progress-fill');
+    const progressPercent = document.getElementById('progress-percent');
+    const progressLabel = document.getElementById('progress-label');
+    const progressStatus = document.getElementById('progress-status');
+    const progressSummary = document.getElementById('progress-summary');
+    const downloadLink = document.getElementById('download-link');
+
+    function setBusyState(active) {{
+      submitButton.disabled = active;
+      loadingState.classList.toggle('show', active);
+      progressShell.classList.toggle('show', active);
+      if (!active) {{
+        submitButton.textContent = document.querySelector('input[name="workflow"]:checked')?.value === 'convert'
+          ? 'Convert File'
+          : 'Compress PPT';
+      }}
+    }}
+
+    function updateProgress(job) {{
+      const percent = Number(job.progress || 0);
+      progressFill.style.width = `${{percent}}%`;
+      progressPercent.textContent = `${{percent}}%`;
+      progressLabel.textContent = job.state === 'complete'
+        ? 'Completed'
+        : job.state === 'failed'
+          ? 'Failed'
+          : 'Processing';
+      progressStatus.textContent = job.error || job.message || 'Processing your file...';
+      progressSummary.textContent = job.summary || '';
+
+      if (job.download_ready && job.download_url) {{
+        downloadLink.href = job.download_url;
+        downloadLink.download = job.output_name || '';
+        downloadLink.classList.add('show');
+      }} else {{
+        downloadLink.classList.remove('show');
+      }}
+    }}
+
+    async function pollJob(jobId) {{
+      while (true) {{
+        const response = await fetch(`/api/jobs/${{jobId}}`, {{ cache: 'no-store' }});
+        if (!response.ok) {{
+          throw new Error('Could not fetch live job status.');
+        }}
+        const job = await response.json();
+        updateProgress(job);
+
+        if (job.state === 'complete') {{
+          setBusyState(false);
+          return;
+        }}
+        if (job.state === 'failed') {{
+          setBusyState(false);
+          return;
+        }}
+
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+      }}
+    }}
 
     function syncWorkflowUI() {{
       const activeWorkflow = workflowInputs.find((input) => input.checked)?.value || 'reduce';
@@ -581,10 +864,43 @@ def render_page(message: str = "", tone: str = "info") -> str:
       input.addEventListener('change', syncModeUI);
     }});
 
-    form.addEventListener('submit', () => {{
-      submitButton.textContent = 'Compressing...';
-      submitButton.disabled = true;
-      loadingState.classList.add('show');
+    form.addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      submitButton.textContent = 'Starting...';
+      progressFill.style.width = '0%';
+      progressPercent.textContent = '0%';
+      progressLabel.textContent = 'Uploading';
+      progressStatus.textContent = 'Sending your file to the server.';
+      progressSummary.textContent = '';
+      downloadLink.classList.remove('show');
+      downloadLink.removeAttribute('href');
+      setBusyState(true);
+
+      try {{
+        const response = await fetch('/api/jobs', {{
+          method: 'POST',
+          body: new FormData(form),
+        }});
+        if (!response.ok) {{
+          const errorData = await response.json().catch(() => ({{ error: 'Processing could not be started.' }}));
+          throw new Error(errorData.error || 'Processing could not be started.');
+        }}
+
+        const data = await response.json();
+        updateProgress(data);
+        submitButton.textContent = 'Working...';
+        await pollJob(data.id);
+      }} catch (error) {{
+        updateProgress({{
+          state: 'failed',
+          progress: 100,
+          message: 'Processing failed.',
+          error: error.message || 'Processing failed.',
+          summary: '',
+          download_ready: false,
+        }});
+        setBusyState(false);
+      }}
     }});
 
     syncWorkflowUI();
@@ -603,6 +919,73 @@ async def home() -> HTMLResponse:
 @app.get("/health")
 async def health() -> JSONResponse:
     return JSONResponse({"ok": True, **capability_summary()})
+
+
+@app.post("/api/jobs")
+async def create_processing_job(
+    source_file: UploadFile = File(...),
+    workflow: str = Form("reduce"),
+    mode: str = Form("target_mb"),
+    target_mb: float = Form(8.0),
+    quality: str = Form("medium"),
+    scale: float = Form(0.85),
+    conversion_preset: str = Form("audio_to_mp3"),
+) -> JSONResponse:
+    if not source_file.filename:
+        return JSONResponse({"error": "Please upload a valid file."}, status_code=400)
+
+    file_bytes = await source_file.read()
+    job_id = create_job(source_file.filename, workflow)
+
+    worker = threading.Thread(
+        target=run_job,
+        kwargs={
+            "job_id": job_id,
+            "filename": source_file.filename,
+            "file_bytes": file_bytes,
+            "workflow": workflow,
+            "mode": mode,
+            "target_mb": target_mb,
+            "quality": quality,
+            "scale": scale,
+            "conversion_preset": conversion_preset,
+        },
+        daemon=True,
+    )
+    worker.start()
+
+    payload = serialize_job(job_id)
+    return JSONResponse(payload or {"error": "Could not create job."}, status_code=200 if payload else 500)
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_processing_job(job_id: str) -> JSONResponse:
+    payload = serialize_job(job_id)
+    if payload is None:
+        return JSONResponse({"error": "Job not found."}, status_code=404)
+    return JSONResponse(payload)
+
+
+@app.get("/api/jobs/{job_id}/download")
+async def download_processing_job(job_id: str) -> Response:
+    payload = serialize_job(job_id)
+    if payload is None:
+        return JSONResponse({"error": "Job not found."}, status_code=404)
+    if not payload["download_ready"] or not payload["output_path"]:
+        return JSONResponse({"error": "Job is not ready for download yet."}, status_code=409)
+
+    with open(payload["output_path"], "rb") as f:
+        output_bytes = f.read()
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{payload["output_name"]}"',
+        "X-Compression-Status": payload["summary"],
+    }
+    return Response(
+        content=output_bytes,
+        media_type=payload["media_type"] or "application/octet-stream",
+        headers=headers,
+    )
 
 
 @app.post("/process")

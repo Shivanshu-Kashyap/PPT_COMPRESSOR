@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Dict, Iterable, List, Tuple
@@ -47,6 +48,7 @@ SCALE_PRESETS: Dict[str, float] = {
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v"}
+ProgressCallback = Callable[[int, str], None]
 
 
 @dataclass
@@ -77,6 +79,12 @@ def file_size_mb(path: str) -> float:
 
 def bytes_to_mb(size_bytes: int) -> float:
     return size_bytes / (1024 * 1024)
+
+
+def emit_progress(callback: ProgressCallback | None, percent: int, message: str) -> None:
+    if callback is None:
+        return
+    callback(max(0, min(100, int(percent))), message)
 
 
 def analyze_ppt_media(input_path: str) -> MediaAnalysis:
@@ -384,13 +392,29 @@ def rewrite_pptx_once(
     output_path: str,
     quality: int,
     scale: float,
+    progress_callback: ProgressCallback | None = None,
+    progress_base: int = 0,
+    progress_span: int = 100,
+    status_prefix: str = "",
 ) -> Tuple[List[CompressionResult], float]:
     results: List[CompressionResult] = []
 
+    emit_progress(
+        progress_callback,
+        progress_base,
+        f"{status_prefix}Opening PowerPoint package.".strip(),
+    )
     with zipfile.ZipFile(input_path, "r") as zin, zipfile.ZipFile(
         output_path, "w", zipfile.ZIP_DEFLATED
     ) as zout:
-        for info in zin.infolist():
+        infos = zin.infolist()
+        media_infos = [
+            info for info in infos if info.filename.lower().startswith("ppt/media/")
+        ]
+        total_media = len(media_infos)
+        processed_media = 0
+
+        for info in infos:
             data = zin.read(info.filename)
 
             if info.filename.lower().startswith("ppt/media/"):
@@ -435,8 +459,22 @@ def rewrite_pptx_once(
                         )
                     )
 
+                processed_media += 1
+                detail = f"{processed_media}/{total_media} media items checked"
+                percent = progress_base + int((processed_media / max(1, total_media)) * progress_span)
+                emit_progress(
+                    progress_callback,
+                    percent,
+                    f"{status_prefix}{detail}.".strip(),
+                )
+
             zout.writestr(info, data)
 
+    emit_progress(
+        progress_callback,
+        progress_base + progress_span,
+        f"{status_prefix}Packaging compressed PowerPoint.".strip(),
+    )
     return results, file_size_mb(output_path)
 
 
@@ -472,18 +510,34 @@ def iter_parameter_candidates(media_stats: MediaAnalysis) -> Iterable[Tuple[int,
 
 
 def reduce_by_target_mb(
-    input_path: str, output_path: str, target_mb: float
+    input_path: str,
+    output_path: str,
+    target_mb: float,
+    progress_callback: ProgressCallback | None = None,
 ) -> Tuple[int, float, bool, bool]:
     tmpdir = create_temp_workdir("ppt_reduce_")
     try:
+        emit_progress(progress_callback, 5, "Inspecting PowerPoint media.")
         media_stats = analyze_ppt_media(input_path)
         best_smallest_path = os.path.join(tmpdir, "best_smallest.pptx")
         best_smallest_size = float("inf")
         best_smallest_params = (QUALITY_PRESETS["high"], 1.0)
+        candidates = list(iter_parameter_candidates(media_stats))
 
-        for quality, scale in iter_parameter_candidates(media_stats):
+        for index, (quality, scale) in enumerate(candidates, start=1):
             trial_path = os.path.join(tmpdir, "trial.pptx")
-            _, size_mb = rewrite_pptx_once(input_path, trial_path, quality, scale)
+            trial_start = 10 + int(((index - 1) / max(1, len(candidates))) * 78)
+            trial_end = 10 + int((index / max(1, len(candidates))) * 78)
+            _, size_mb = rewrite_pptx_once(
+                input_path,
+                trial_path,
+                quality,
+                scale,
+                progress_callback=progress_callback,
+                progress_base=trial_start,
+                progress_span=max(1, trial_end - trial_start),
+                status_prefix=f"Trial {index}/{len(candidates)}: ",
+            )
 
             if size_mb < best_smallest_size:
                 best_smallest_size = size_mb
@@ -493,14 +547,18 @@ def reduce_by_target_mb(
             # Candidates are ordered from lighter to stronger compression, so
             # the first one at or below target is the closest acceptable hit.
             if size_mb <= target_mb:
+                emit_progress(progress_callback, 92, "Target reached. Preparing download.")
                 shutil.copyfile(trial_path, output_path)
                 exact_ok = pad_file_to_exact_size(output_path, target_mb_to_bytes(target_mb))
+                emit_progress(progress_callback, 100, "Compression complete.")
                 return quality, file_size_mb(output_path), exact_ok, True
 
         # If we can get at or below target, pad bytes to match exact target size.
         if best_smallest_size <= target_mb and os.path.exists(best_smallest_path):
+            emit_progress(progress_callback, 92, "Target reached. Preparing download.")
             shutil.copyfile(best_smallest_path, output_path)
             exact_ok = pad_file_to_exact_size(output_path, target_mb_to_bytes(target_mb))
+            emit_progress(progress_callback, 100, "Compression complete.")
             return best_smallest_params[0], file_size_mb(output_path), exact_ok, True
 
         if os.path.exists(best_smallest_path):
@@ -508,6 +566,7 @@ def reduce_by_target_mb(
         else:
             shutil.copyfile(input_path, output_path)
 
+        emit_progress(progress_callback, 100, "Finished best-effort compression.")
         return best_smallest_params[0], best_smallest_size, False, False
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

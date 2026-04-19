@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,7 @@ VIDEO_EXTS = {
 }
 PRESENTATION_EXTS = {".ppt", ".pptx"}
 PDF_EXTS = {".pdf"}
+ProgressCallback = Callable[[int, str], None]
 
 
 @dataclass(frozen=True)
@@ -126,9 +128,21 @@ def validate_input_for_preset(input_ext: str, preset_key: str) -> None:
         raise ValueError("Video to MP4 requires a supported video file.")
 
 
-def convert_with_ffmpeg(input_path: str, output_path: str, preset_key: str) -> None:
+def emit_progress(callback: ProgressCallback | None, percent: int, message: str) -> None:
+    if callback is None:
+        return
+    callback(max(0, min(100, int(percent))), message)
+
+
+def convert_with_ffmpeg(
+    input_path: str,
+    output_path: str,
+    preset_key: str,
+    progress_callback: ProgressCallback | None = None,
+) -> None:
     if not ffmpeg_available():
         raise RuntimeError("ffmpeg is not available in this runtime.")
+    emit_progress(progress_callback, 25, "Preparing ffmpeg conversion.")
 
     if preset_key == "audio_to_mp3":
         command = [
@@ -185,12 +199,19 @@ def convert_with_ffmpeg(input_path: str, output_path: str, preset_key: str) -> N
     )
     if completed.returncode != 0 or not os.path.exists(output_path):
         raise RuntimeError("Conversion failed while running ffmpeg.")
+    emit_progress(progress_callback, 90, "Finalizing converted file.")
 
 
-def convert_with_office(input_path: str, output_dir: str, preset_key: str) -> str:
+def convert_with_office(
+    input_path: str,
+    output_dir: str,
+    preset_key: str,
+    progress_callback: ProgressCallback | None = None,
+) -> str:
     command = office_command()
     if command is None:
         raise RuntimeError("LibreOffice is not available in this runtime.")
+    emit_progress(progress_callback, 25, "Preparing office conversion.")
 
     input_name = Path(input_path).stem
     if preset_key == "ppt_to_pdf":
@@ -218,21 +239,29 @@ def convert_with_office(input_path: str, output_dir: str, preset_key: str) -> st
     )
     if completed.returncode != 0 or not os.path.exists(expected_path):
         raise RuntimeError("Conversion failed while running LibreOffice.")
+    emit_progress(progress_callback, 90, "Finalizing converted file.")
     return expected_path
 
 
-def convert_file(input_path: str, preset_key: str, output_dir: str) -> tuple[str, str]:
+def convert_file(
+    input_path: str,
+    preset_key: str,
+    output_dir: str,
+    progress_callback: ProgressCallback | None = None,
+) -> tuple[str, str]:
     input_ext = Path(input_path).suffix.lower()
+    emit_progress(progress_callback, 10, "Validating file and conversion settings.")
     validate_input_for_preset(input_ext, preset_key)
     preset = PRESETS[preset_key]
     output_name = f"{Path(input_path).stem}{preset.output_ext}"
     output_path = os.path.join(output_dir, output_name)
 
     if preset.category in {"audio", "video"}:
-        convert_with_ffmpeg(input_path, output_path, preset_key)
+        convert_with_ffmpeg(input_path, output_path, preset_key, progress_callback)
     else:
-        output_path = convert_with_office(input_path, output_dir, preset_key)
+        output_path = convert_with_office(input_path, output_dir, preset_key, progress_callback)
 
+    emit_progress(progress_callback, 100, "Conversion complete.")
     return output_path, guess_media_type(output_path)
 
 
