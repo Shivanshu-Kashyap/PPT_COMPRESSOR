@@ -30,6 +30,8 @@ from typing import Dict, Iterable, List, Tuple
 
 from PIL import Image
 
+from conversion_utils import ffmpeg_available
+
 
 QUALITY_PRESETS: Dict[str, int] = {
     "low": 45,
@@ -187,20 +189,6 @@ def create_temp_workdir(prefix: str) -> str:
     path = os.path.join(temp_root_dir(), f"{prefix}{uuid.uuid4().hex}")
     os.makedirs(path, exist_ok=True)
     return path
-
-
-@lru_cache(maxsize=1)
-def ffmpeg_available() -> bool:
-    try:
-        completed = subprocess.run(
-            ["ffmpeg", "-version"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    except FileNotFoundError:
-        return False
-    return completed.returncode == 0
 
 
 def compress_jpeg(image: Image.Image, quality: int, scale: float) -> bytes:

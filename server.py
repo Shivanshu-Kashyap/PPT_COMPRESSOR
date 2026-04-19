@@ -5,6 +5,13 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from conversion_utils import (
+    all_presets,
+    available_presets,
+    capability_summary,
+    convert_file,
+    office_conversion_available,
+)
 from reduce_ppt_size import (
     QUALITY_PRESETS,
     analyze_ppt_media,
@@ -26,6 +33,18 @@ def parse_quality_value(value: str) -> int:
     return int(value)
 
 
+def preset_options_markup() -> str:
+    available_keys = {preset.key for preset in available_presets()}
+    options: list[str] = []
+    for preset in all_presets():
+        disabled = " disabled" if preset.key not in available_keys else ""
+        suffix = "" if preset.key in available_keys else " (Unavailable here)"
+        options.append(
+            f'<option value="{preset.key}"{disabled}>{preset.label}{suffix}</option>'
+        )
+    return "\n".join(options)
+
+
 def render_page(message: str = "", tone: str = "info") -> str:
     colors = {
         "info": ("rgba(14, 35, 58, 0.82)", "#d9f3ff", "#5eead4"),
@@ -44,6 +63,11 @@ def render_page(message: str = "", tone: str = "info") -> str:
         "Video recompression is enabled."
         if ffmpeg_available()
         else "Video recompression is unavailable in this runtime, so only supported images will be reduced."
+    )
+    office_note = (
+        "PPT and PDF conversion is enabled."
+        if office_conversion_available()
+        else "PPT and PDF conversion needs LibreOffice or PowerPoint in the runtime, so those options are disabled here."
     )
 
     return f"""
@@ -428,33 +452,47 @@ def render_page(message: str = "", tone: str = "info") -> str:
       <section class="panel form-panel">
         <div class="form-card">
           <h2 class="section-title">Upload and reduce</h2>
-          <p class="section-copy">Built for deployment on Vercel with a clean upload flow and a faster compression pipeline for video-heavy presentations.</p>
-          <form id="compress-form" method="post" action="/compress" enctype="multipart/form-data">
+          <p class="section-copy">Built for deployment on Vercel with a clean upload flow, faster PPT compression, and a broader file conversion toolbox.</p>
+          <form id="compress-form" method="post" action="/process" enctype="multipart/form-data">
             <div class="field">
-              <label for="pptx_file">PowerPoint file</label>
-              <input id="pptx_file" name="pptx_file" type="file" accept=".pptx" required>
+              <label for="source_file">Source file</label>
+              <input id="source_file" name="source_file" type="file" accept=".ppt,.pptx,.pdf,.wav,.mp3,.m4a,.aac,.ogg,.flac,.wma,.mp4,.mov,.m4v,.avi,.mkv,.webm,.wmv,.mpeg,.mpg" required>
             </div>
 
             <div class="field">
-              <label>Compression mode</label>
+              <label>Workflow</label>
               <div class="mode-pills">
-                <label class="pill active" data-mode-choice="target_mb">
+                <label class="pill active" data-mode-choice="reduce">
+                  <input type="radio" name="workflow" value="reduce" checked>
+                  Reduce PPT size
+                </label>
+                <label class="pill" data-mode-choice="convert">
+                  <input type="radio" name="workflow" value="convert">
+                  Convert file
+                </label>
+              </div>
+            </div>
+
+            <div class="field" data-workflow-field="reduce">
+              <label>PPT compression mode</label>
+              <div class="mode-pills">
+                <label class="pill active" data-reduce-choice="target_mb">
                   <input type="radio" name="mode" value="target_mb" checked>
                   Hit a target size
                 </label>
-                <label class="pill" data-mode-choice="quality">
+                <label class="pill" data-reduce-choice="quality">
                   <input type="radio" name="mode" value="quality">
                   Tune by quality
                 </label>
               </div>
             </div>
 
-            <div class="row">
-              <div class="field" data-mode-field="target_mb">
+            <div class="row" data-workflow-field="reduce">
+              <div class="field" data-reduce-field="target_mb">
                 <label for="target_mb">Target size (MB)</label>
                 <input id="target_mb" name="target_mb" type="number" min="0.1" step="0.1" value="8.0">
               </div>
-              <div class="field" data-mode-field="quality">
+              <div class="field" data-reduce-field="quality">
                 <label for="quality">Quality</label>
                 <select id="quality" name="quality">
                   <option value="medium">Medium</option>
@@ -465,7 +503,7 @@ def render_page(message: str = "", tone: str = "info") -> str:
               </div>
             </div>
 
-            <div class="row">
+            <div class="row" data-workflow-field="reduce">
               <div class="field">
                 <label for="scale">Scale</label>
                 <input id="scale" name="scale" type="number" min="0.1" max="1.0" step="0.01" value="0.85">
@@ -478,16 +516,24 @@ def render_page(message: str = "", tone: str = "info") -> str:
               </div>
             </div>
 
+            <div class="field" data-workflow-field="convert" style="display:none;">
+              <label for="conversion_preset">Convert file to</label>
+              <select id="conversion_preset" name="conversion_preset">
+                {preset_options_markup()}
+              </select>
+              <p class="footer-note">{office_note}</p>
+            </div>
+
             <button id="submit-button" type="submit">Compress PPT</button>
             <div id="loading-state" class="loading">
               <span class="dot"></span>
-              Compression is running. Video-heavy files can take a bit longer.
+              Processing is running. Video-heavy files can take a bit longer.
             </div>
 
             <div class="helper-grid">
-              <div class="helper">Best for oversized screenshots, exported dashboards, and image-heavy decks.</div>
-              <div class="helper">Target mode is fastest when you want a good shareable output without manual tuning.</div>
-              <div class="helper">If your deck has a long demo clip, stronger reduction may still take extra time.</div>
+              <div class="helper">Reduce PPT size for oversized screenshots, exported dashboards, and decks with embedded media.</div>
+              <div class="helper">Convert WAV to MP3, MP3 to WAV, or common video formats to MP4 with ffmpeg-backed processing.</div>
+              <div class="helper">PPT to PDF and PDF to PPTX show up only when the runtime has an Office conversion engine.</div>
             </div>
             <p class="footer-note">This deployed UI uses FastAPI rather than Streamlit so it fits Vercel's Python runtime model cleanly.</p>
           </form>
@@ -497,22 +543,40 @@ def render_page(message: str = "", tone: str = "info") -> str:
   </div>
   <script>
     const pills = Array.from(document.querySelectorAll('[data-mode-choice]'));
+    const workflowInputs = Array.from(document.querySelectorAll('input[name="workflow"]'));
+    const reducePills = Array.from(document.querySelectorAll('[data-reduce-choice]'));
     const modeInputs = Array.from(document.querySelectorAll('input[name="mode"]'));
-    const targetField = document.querySelector('[data-mode-field="target_mb"]');
-    const qualityField = document.querySelector('[data-mode-field="quality"]');
+    const workflowFields = Array.from(document.querySelectorAll('[data-workflow-field]'));
+    const targetField = document.querySelector('[data-reduce-field="target_mb"]');
+    const qualityField = document.querySelector('[data-reduce-field="quality"]');
     const form = document.getElementById('compress-form');
     const loadingState = document.getElementById('loading-state');
     const submitButton = document.getElementById('submit-button');
 
+    function syncWorkflowUI() {{
+      const activeWorkflow = workflowInputs.find((input) => input.checked)?.value || 'reduce';
+      pills.forEach((pill) => {{
+        pill.classList.toggle('active', pill.dataset.modeChoice === activeWorkflow);
+      }});
+      workflowFields.forEach((field) => {{
+        const matches = field.dataset.workflowField === activeWorkflow;
+        field.style.display = matches ? '' : 'none';
+      }});
+      submitButton.textContent = activeWorkflow === 'convert' ? 'Convert File' : 'Compress PPT';
+    }}
+
     function syncModeUI() {{
       const activeMode = modeInputs.find((input) => input.checked)?.value || 'target_mb';
-      pills.forEach((pill) => {{
-        pill.classList.toggle('active', pill.dataset.modeChoice === activeMode);
+      reducePills.forEach((pill) => {{
+        pill.classList.toggle('active', pill.dataset.reduceChoice === activeMode);
       }});
       targetField.style.opacity = activeMode === 'target_mb' ? '1' : '0.68';
       qualityField.style.opacity = activeMode === 'quality' ? '1' : '0.68';
     }}
 
+    workflowInputs.forEach((input) => {{
+      input.addEventListener('change', syncWorkflowUI);
+    }});
     modeInputs.forEach((input) => {{
       input.addEventListener('change', syncModeUI);
     }});
@@ -523,6 +587,7 @@ def render_page(message: str = "", tone: str = "info") -> str:
       loadingState.classList.add('show');
     }});
 
+    syncWorkflowUI();
     syncModeUI();
   </script>
 </body>
@@ -537,65 +602,80 @@ async def home() -> HTMLResponse:
 
 @app.get("/health")
 async def health() -> JSONResponse:
-    return JSONResponse({"ok": True, "ffmpeg": ffmpeg_available()})
+    return JSONResponse({"ok": True, **capability_summary()})
 
 
-@app.post("/compress")
-async def compress(
-    pptx_file: UploadFile = File(...),
+@app.post("/process")
+async def process_file(
+    source_file: UploadFile = File(...),
+    workflow: str = Form("reduce"),
     mode: str = Form("target_mb"),
     target_mb: float = Form(8.0),
     quality: str = Form("medium"),
     scale: float = Form(0.85),
+    conversion_preset: str = Form("audio_to_mp3"),
 ) -> Response:
-    if not pptx_file.filename or not pptx_file.filename.lower().endswith(".pptx"):
-        return HTMLResponse(render_page("Please upload a valid .pptx file.", "error"), status_code=400)
+    if not source_file.filename:
+        return HTMLResponse(render_page("Please upload a valid file.", "error"), status_code=400)
 
-    file_bytes = await pptx_file.read()
+    file_bytes = await source_file.read()
 
     with tempfile.TemporaryDirectory(prefix="ppt_api_") as tmpdir:
-        input_path = os.path.join(tmpdir, pptx_file.filename)
-        output_name = f"{Path(pptx_file.filename).stem}_compressed.pptx"
-        output_path = os.path.join(tmpdir, output_name)
+        input_path = os.path.join(tmpdir, source_file.filename)
 
         with open(input_path, "wb") as f:
             f.write(file_bytes)
 
-        original_mb = file_size_mb(input_path)
-        media_stats = analyze_ppt_media(input_path)
+        if workflow == "convert":
+            try:
+                output_path, media_type = convert_file(input_path, conversion_preset, tmpdir)
+            except Exception as exc:
+                return HTMLResponse(render_page(str(exc), "error"), status_code=400)
 
-        if mode == "quality":
-            quality_value = parse_quality_value(quality)
-            rewrite_pptx_once(
-                input_path=input_path,
-                output_path=output_path,
-                quality=quality_value,
-                scale=scale,
-            )
-            status_text = (
-                f"Original: {original_mb:.2f} MB. "
-                f"Mode: quality {quality_value}, scale {scale:.2f}. "
-                f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
-            )
+            output_name = os.path.basename(output_path)
+            status_text = f"Converted {source_file.filename} to {output_name}."
         else:
-            used_quality, final_mb, _, found_under_target = reduce_by_target_mb(
-                input_path=input_path,
-                output_path=output_path,
-                target_mb=target_mb,
-            )
-            if found_under_target:
+            if not source_file.filename.lower().endswith(".pptx"):
+                return HTMLResponse(render_page("PPT reduction requires a .pptx file.", "error"), status_code=400)
+
+            output_name = f"{Path(source_file.filename).stem}_compressed.pptx"
+            output_path = os.path.join(tmpdir, output_name)
+            media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            original_mb = file_size_mb(input_path)
+            media_stats = analyze_ppt_media(input_path)
+
+            if mode == "quality":
+                quality_value = parse_quality_value(quality)
+                rewrite_pptx_once(
+                    input_path=input_path,
+                    output_path=output_path,
+                    quality=quality_value,
+                    scale=scale,
+                )
                 status_text = (
                     f"Original: {original_mb:.2f} MB. "
-                    f"Output: {final_mb:.2f} MB for target {target_mb:.2f} MB. "
-                    f"Selected quality approx: {used_quality}. "
+                    f"Mode: quality {quality_value}, scale {scale:.2f}. "
                     f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
                 )
             else:
-                status_text = (
-                    f"Original: {original_mb:.2f} MB. "
-                    f"Could not reach {target_mb:.2f} MB. "
-                    f"Supported image/video bytes: {bytes_to_mb(media_stats.compressible_bytes):.2f} MB."
+                used_quality, final_mb, _, found_under_target = reduce_by_target_mb(
+                    input_path=input_path,
+                    output_path=output_path,
+                    target_mb=target_mb,
                 )
+                if found_under_target:
+                    status_text = (
+                        f"Original: {original_mb:.2f} MB. "
+                        f"Output: {final_mb:.2f} MB for target {target_mb:.2f} MB. "
+                        f"Selected quality approx: {used_quality}. "
+                        f"Supported assets: {media_stats.image_files} image(s), {media_stats.video_files} video(s)."
+                    )
+                else:
+                    status_text = (
+                        f"Original: {original_mb:.2f} MB. "
+                        f"Could not reach {target_mb:.2f} MB. "
+                        f"Supported image/video bytes: {bytes_to_mb(media_stats.compressible_bytes):.2f} MB."
+                    )
 
         with open(output_path, "rb") as f:
             output_bytes = f.read()
@@ -606,6 +686,27 @@ async def compress(
     }
     return Response(
         content=output_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        media_type=media_type,
         headers=headers,
+    )
+
+
+@app.post("/compress")
+async def compress_alias(
+    source_file: UploadFile = File(...),
+    workflow: str = Form("reduce"),
+    mode: str = Form("target_mb"),
+    target_mb: float = Form(8.0),
+    quality: str = Form("medium"),
+    scale: float = Form(0.85),
+    conversion_preset: str = Form("audio_to_mp3"),
+) -> Response:
+    return await process_file(
+        source_file=source_file,
+        workflow=workflow,
+        mode=mode,
+        target_mb=target_mb,
+        quality=quality,
+        scale=scale,
+        conversion_preset=conversion_preset,
     )
