@@ -41,6 +41,7 @@ This repo now includes a Vercel-compatible FastAPI entrypoint in `server.py`.
 Notes:
 
 - Vercel's Python runtime expects an exported ASGI/WSGI app, which is why the Streamlit file alone was not enough.
+- Vercel can detect `server.py` automatically, so no custom `vercel.json` runtime config is required for this setup.
 - The deployed Vercel UI is a simple upload form, not the full Streamlit interface.
 - Video compression depends on `ffmpeg` being available in the runtime. If it is unavailable on Vercel, the app will still compress supported images.
 
